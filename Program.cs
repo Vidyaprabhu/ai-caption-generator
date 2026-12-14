@@ -59,12 +59,13 @@ async Task<string> GenerateCaptionAsync(string topic, string tone)
         Write 3 short Instagram captions about: {topic}
         Tone: {tones[tone]}.
         Make each one clearly different in angle and opening words.
-        Return only a numbered list.
+        Return only a numbered list. Do not use emojis.
         """;
 
     var response = await client.Models.GenerateContentAsync(model: model, contents: prompt);
-    var text = response.Candidates?.FirstOrDefault()?.Content?.Parts?.FirstOrDefault()?.Text;
-    return text?.Trim() ?? "The model returned no text. Try another topic.";
+    var parts = response.Candidates?.FirstOrDefault()?.Content?.Parts;
+    var text = string.Concat(parts?.Select(p => p.Text) ?? []).Trim();
+    return text.Length > 0 ? text : "The model returned no text. Try another topic.";
 }
 
 static string FriendlyError(Exception ex)
