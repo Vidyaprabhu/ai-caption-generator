@@ -1,5 +1,7 @@
 using DotNetEnv;
 using Google.GenAI;
+using Google.GenAI.Types;
+using Environment = System.Environment;
 
 Env.TraversePath().Load();
 
@@ -11,39 +13,77 @@ if (string.IsNullOrEmpty(apiKey))
 }
 
 var model = Environment.GetEnvironmentVariable("GEMINI_MODEL") ?? "gemini-3.5-flash-lite";
-var tones = new Dictionary<string, string>
-{
-    ["funny"] = "funny and playful, with a clever twist",
-    ["professional"] = "polished and professional",
-    ["casual"] = "relaxed, upbeat and conversational"
-};
 var client = new Client(apiKey: apiKey);
+var config = new GenerateContentConfig
+{
+    SystemInstruction = new Content { Parts = new List<Part> { new Part { Text = Prompts.System } } }
+};
 
-Console.WriteLine("Caption generator (type 'quit' to exit)");
+var historyPath = Path.Combine(Directory.GetCurrentDirectory(), "history.json");
+var history = ContentHistory.Load(historyPath);
+var useExamples = true;
+string? lastType = null, lastTopic = null, lastPrompt = null;
+
+Console.WriteLine($"ContentForge ({history.Entries.Count} past items loaded)");
 
 while (true)
 {
-    Console.Write("\nTopic: ");
-    var topic = Console.ReadLine()?.Trim();
-    if (topic is null || topic.Equals("quit", StringComparison.OrdinalIgnoreCase)) break;
-    if (topic.Length == 0)
-    {
-        Console.WriteLine("Please type a topic first.");
-        continue;
-    }
-
-    Console.Write("Tone (funny/professional/casual) [casual]: ");
-    var tone = Console.ReadLine()?.Trim().ToLowerInvariant();
-    if (tone is null or "quit") break;
-    if (!tones.ContainsKey(tone))
-    {
-        if (tone.Length > 0) Console.WriteLine("Unknown tone, using casual.");
-        tone = "casual";
-    }
+    Console.WriteLine("\n1) Caption  2) Tweet  3) Blog outline  4) View history  5) Regenerate  6) Toggle tweet examples  7) Quit");
+    Console.Write("Choose: ");
+    var choice = Console.ReadLine()?.Trim().ToLowerInvariant();
+    if (choice is null or "7" or "quit") break;
 
     try
     {
-        Console.WriteLine("\n" + await GenerateCaptionAsync(topic, tone));
+        switch (choice)
+        {
+            case "1":
+                {
+                    var topic = AskTopic();
+                    if (topic is null) break;
+                    var tone = AskTone();
+                    await RunAsync("Caption", topic, Prompts.Caption(topic, tone), addHashtags: true);
+                    break;
+                }
+            case "2":
+                {
+                    var topic = AskTopic();
+                    if (topic is null) break;
+                    await RunAsync("Tweet", topic, Prompts.Tweet(topic, useExamples));
+                    break;
+                }
+            case "3":
+                {
+                    var topic = AskTopic();
+                    if (topic is null) break;
+                    await RunAsync("Blog outline", topic, Prompts.BlogOutline(topic));
+                    break;
+                }
+            case "4":
+                ShowHistory();
+                break;
+            case "5":
+                {
+                    if (lastPrompt is null)
+                    {
+                        Console.WriteLine("Nothing to regenerate yet. Generate something first.");
+                        break;
+                    }
+                    Console.Write("Adjustment [make it shorter]: ");
+                    var instruction = Console.ReadLine()?.Trim();
+                    if (string.IsNullOrEmpty(instruction)) instruction = "make it shorter";
+                    await RunAsync(lastType!, lastTopic!, Prompts.Adjust(lastPrompt, instruction),
+                        addHashtags: lastType == "Caption", note: " (adjusted)");
+                    break;
+                }
+            case "6":
+                useExamples = !useExamples;
+                Console.WriteLine($"Tweet few-shot examples are now {(useExamples ? "ON" : "OFF")}.");
+                break;
+            default:
+                Console.WriteLine("Please choose a number from 1 to 7.");
+                break;
+        }
     }
     catch (Exception ex)
     {
@@ -51,25 +91,71 @@ while (true)
     }
 }
 
-Console.WriteLine("Goodbye!");
+history.Save(historyPath);
+Console.WriteLine("History saved. Goodbye!");
 
-async Task<string> GenerateCaptionAsync(string topic, string tone)
+string? AskTopic()
 {
-    var prompt = $"""
-        Write 3 short Instagram captions about: {topic}
-        Tone: {tones[tone]}.
-        Make each one clearly different in angle and opening words.
-        Return only a numbered list. Do not use emojis.
-        """;
+    Console.Write("Topic: ");
+    var topic = Console.ReadLine()?.Trim();
+    if (string.IsNullOrEmpty(topic))
+    {
+        Console.WriteLine("Please type a topic first.");
+        return null;
+    }
+    return topic;
+}
 
-    var response = await client.Models.GenerateContentAsync(model: model, contents: prompt);
+string AskTone()
+{
+    Console.Write("Tone (funny/professional/casual) [casual]: ");
+    var tone = Console.ReadLine()?.Trim().ToLowerInvariant() ?? "";
+    if (Prompts.Tones.ContainsKey(tone)) return tone;
+    if (tone.Length > 0) Console.WriteLine("Unknown tone, using casual.");
+    return "casual";
+}
+
+async Task<string> GenerateAsync(string prompt)
+{
+    var response = await client.Models.GenerateContentAsync(model: model, contents: prompt, config: config);
     var parts = response.Candidates?.FirstOrDefault()?.Content?.Parts;
     var text = string.Concat(parts?.Select(p => p.Text) ?? []).Trim();
-    return text.Length > 0 ? text : "The model returned no text. Try another topic.";
+    if (text.Length == 0) throw new InvalidOperationException("The model returned no text. Try another topic.");
+    return text;
+}
+
+async Task RunAsync(string type, string topic, string prompt, bool addHashtags = false, string note = "")
+{
+    var output = await GenerateAsync(prompt);
+    if (addHashtags) output += "\n\n" + await GenerateAsync(Prompts.Hashtags(topic));
+
+    lastType = type;
+    lastTopic = topic;
+    lastPrompt = prompt;
+    history.Add(type + note, topic, output);
+    history.Save(historyPath);
+    Console.WriteLine("\n" + output);
+}
+
+void ShowHistory()
+{
+    if (history.Entries.Count == 0)
+    {
+        Console.WriteLine("No history yet.");
+        return;
+    }
+    var recent = history.Entries.TakeLast(5).ToList();
+    Console.WriteLine($"\nShowing last {recent.Count} of {history.Entries.Count}:");
+    foreach (var e in recent)
+    {
+        Console.WriteLine($"\n[{e.Timestamp:yyyy-MM-dd HH:mm}] {e.Type} - {e.Topic}");
+        Console.WriteLine(e.Output);
+    }
 }
 
 static string FriendlyError(Exception ex)
 {
+    if (ex is InvalidOperationException) return ex.Message;
     if (ex.Message.Contains("API key", StringComparison.OrdinalIgnoreCase))
         return "Your API key was rejected. Check GEMINI_API_KEY in .env.";
     if (ex.Message.Contains("quota", StringComparison.OrdinalIgnoreCase))
