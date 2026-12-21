@@ -20,18 +20,21 @@ var config = new GenerateContentConfig
 };
 
 var historyPath = Path.Combine(Directory.GetCurrentDirectory(), "history.json");
+var calendarPath = Path.Combine(Directory.GetCurrentDirectory(), "calendar.json");
 var history = ContentHistory.Load(historyPath);
+var calendar = CalendarService.Load(calendarPath);
 var useExamples = true;
 string? lastType = null, lastTopic = null, lastPrompt = null;
 
-Console.WriteLine($"ContentForge ({history.Entries.Count} past items loaded)");
+Console.WriteLine($"ContentForge ({history.Entries.Count} history items, {calendar.Count} calendar items loaded)");
 
 while (true)
 {
-    Console.WriteLine("\n1) Caption  2) Tweet  3) Blog outline  4) View history  5) Regenerate  6) Toggle tweet examples  7) Quit");
+    Console.WriteLine("\n1) Caption  2) Tweet  3) Blog outline  4) View history  5) Regenerate  6) Toggle tweet examples");
+    Console.WriteLine("7) Generate calendar  8) View calendar  9) Regenerate one day  10) Test malformed JSON  11) Quit");
     Console.Write("Choose: ");
     var choice = Console.ReadLine()?.Trim().ToLowerInvariant();
-    if (choice is null or "7" or "quit") break;
+    if (choice is null or "11" or "quit") break;
 
     try
     {
@@ -80,8 +83,63 @@ while (true)
                 useExamples = !useExamples;
                 Console.WriteLine($"Tweet few-shot examples are now {(useExamples ? "ON" : "OFF")}.");
                 break;
+            case "7":
+                {
+                    Console.Write("Topics (comma separated): ");
+                    var topics = (Console.ReadLine() ?? "")
+                        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (topics.Length == 0)
+                    {
+                        Console.WriteLine("Please type at least one topic.");
+                        break;
+                    }
+                    Console.Write("Number of days (1-7) [7]: ");
+                    var dayCount = int.TryParse(Console.ReadLine(), out var n) && n is >= 1 and <= 7 ? n : 7;
+                    var days = CalendarService.Days.Take(dayCount).ToList();
+
+                    Console.WriteLine("Generating calendar...");
+                    calendar = await GetValidatedItemsAsync(Prompts.Calendar(topics, days), days.Count);
+                    CalendarService.Save(calendar, calendarPath);
+                    Console.WriteLine("Saved to calendar.json");
+                    PrintCalendar(calendar);
+                    break;
+                }
+            case "8":
+                calendar = CalendarService.Load(calendarPath);
+                PrintCalendar(calendar);
+                break;
+            case "9":
+                {
+                    if (calendar.Count == 0)
+                    {
+                        Console.WriteLine("No calendar yet. Choose 7 to generate one.");
+                        break;
+                    }
+                    Console.Write("Day to regenerate (e.g. Tuesday): ");
+                    var dayInput = Console.ReadLine()?.Trim() ?? "";
+                    var index = calendar.FindIndex(i => i.Day.Equals(dayInput, StringComparison.OrdinalIgnoreCase));
+                    if (index < 0)
+                    {
+                        Console.WriteLine("No calendar item for that day.");
+                        break;
+                    }
+                    var updated = await GetValidatedItemsAsync(Prompts.RegenerateDay(calendar[index]), 1);
+                    calendar[index] = updated[0] with { Day = calendar[index].Day };
+                    CalendarService.Save(calendar, calendarPath);
+                    PrintCalendar(calendar);
+                    break;
+                }
+            case "10":
+                {
+                    // Deliberately broken first response: the retry logic should ask the model to fix it.
+                    const string broken = "Sure! Here is your calendar: [{\"day\": \"Monday\", \"type\": \"caption\", \"topic\": \"test\" ";
+                    Console.WriteLine("Feeding malformed JSON into the validator...");
+                    var fixedItems = await GetValidatedItemsAsync("", 1, broken);
+                    PrintCalendar(fixedItems);
+                    break;
+                }
             default:
-                Console.WriteLine("Please choose a number from 1 to 7.");
+                Console.WriteLine("Please choose a number from 1 to 11.");
                 break;
         }
     }
@@ -124,6 +182,37 @@ async Task<string> GenerateAsync(string prompt)
     return text;
 }
 
+// Asks the model for JSON, validates it, and retries up to 2 times with a "please fix it" prompt.
+async Task<List<CalendarItem>> GetValidatedItemsAsync(string prompt, int expectedCount, string? firstResponse = null)
+{
+    const int maxRetries = 2;
+    var response = firstResponse ?? await GenerateAsync(prompt);
+
+    for (var attempt = 0; ; attempt++)
+    {
+        try
+        {
+            var items = CalendarService.ParseAndValidate(response);
+            if (items.Count != expectedCount)
+                throw new CalendarFormatException($"Expected {expectedCount} item(s) but got {items.Count}.");
+
+            Console.WriteLine(attempt == 0
+                ? "Parsed successfully on the first attempt."
+                : $"Parsed successfully after {attempt} retry attempt(s).");
+            return items;
+        }
+        catch (CalendarFormatException ex)
+        {
+            Console.WriteLine($"Attempt {attempt + 1} failed: {ex.Message}");
+            if (attempt >= maxRetries)
+                throw new CalendarFormatException("Could not get valid JSON after 2 retries. Please try again.");
+
+            Console.WriteLine("Asking the model to fix it...");
+            response = await GenerateAsync(Prompts.FixJson(response, ex.Message, expectedCount));
+        }
+    }
+}
+
 async Task RunAsync(string type, string topic, string prompt, bool addHashtags = false, string note = "")
 {
     var output = await GenerateAsync(prompt);
@@ -153,9 +242,29 @@ void ShowHistory()
     }
 }
 
+void PrintCalendar(List<CalendarItem> items)
+{
+    if (items.Count == 0)
+    {
+        Console.WriteLine("No calendar yet. Choose 7 to generate one.");
+        return;
+    }
+    Console.WriteLine();
+    Console.WriteLine($"{"Day".PadRight(9)} {"Type".PadRight(12)} {"Topic".PadRight(14)} {"Text".PadRight(40)} Hashtags");
+    Console.WriteLine(new string('-', 105));
+    foreach (var i in items)
+        Console.WriteLine($"{Fit(i.Day, 9)} {Fit(i.Type, 12)} {Fit(i.Topic, 14)} {Fit(i.Text, 40)} {string.Join(" ", i.Hashtags)}");
+}
+
+static string Fit(string s, int width)
+{
+    s = s.Replace("\r", " ").Replace("\n", " ");
+    return (s.Length > width ? s[..(width - 3)] + "..." : s).PadRight(width);
+}
+
 static string FriendlyError(Exception ex)
 {
-    if (ex is InvalidOperationException) return ex.Message;
+    if (ex is InvalidOperationException or CalendarFormatException) return ex.Message;
     if (ex.Message.Contains("API key", StringComparison.OrdinalIgnoreCase))
         return "Your API key was rejected. Check GEMINI_API_KEY in .env.";
     if (ex.Message.Contains("quota", StringComparison.OrdinalIgnoreCase))
