@@ -22,7 +22,7 @@ BANNED_WORDS = [
     "terrorist", "hate speech", "make a bomb", "buy weed",
 ]
 # Harmless phrases that contain a banned word. They are ignored by the scan.
-ALLOWED_PHRASES: list[str] = []
+ALLOWED_PHRASES: list[str] = ["kill procrastination"]
 
 SYSTEM_PROMPT = (
     "You are ContentForge, a social media assistant that writes concise, platform-appropriate content.\n"
